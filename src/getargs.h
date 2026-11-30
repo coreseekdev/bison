@@ -59,10 +59,10 @@ extern bool nondeterministic_parser;
 /* --language.  */
 struct bison_language
 {
-  char language[sizeof "Java"];
-  char skeleton[sizeof "java-skel.m4"];
-  char src_extension[sizeof ".java"];
-  char header_extension[sizeof ".java"];
+  char language[sizeof "Java" > sizeof "rust" ? sizeof "Java" : sizeof "rust"];
+  char skeleton[sizeof "rust-skel.m4"];
+  char src_extension[sizeof ".rs" > sizeof ".java" ? sizeof ".rs" : sizeof ".java"];
+  char header_extension[sizeof ".rs" > sizeof ".java" ? sizeof ".rs" : sizeof ".java"];
   bool add_tab;
 };
 

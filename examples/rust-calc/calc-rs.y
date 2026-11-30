@@ -4,6 +4,7 @@
 //   - 动作保持 $1/$$ 语法（骨架展开为帧取值/yyval 成员访问）
 //   - 词法器/main 以 epilogue 携带（bison 原样拷贝到生成文件尾部）
 %define parse.error verbose
+%locations
 %code top {
 // C %union { long num; } 的 Rust 镜像（消费者手写）。
 #[derive(Clone, Default, Debug)]

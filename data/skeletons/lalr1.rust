@@ -122,6 +122,10 @@ b4_output_begin([b4_parser_file_name])[
 ]b4_percent_code_get([[requires]])[
 ]b4_user_pre_prologue[
 ]b4_user_post_prologue[
+// %locations：位置栈/合并全程启用（不按标志裁剪，偏差见 README-fork.md）；
+// 此处引用 locations 条件宏以登记该 %define（未登记会被 bison 判 unused 拒绝）。
+]b4_locations_if([[]])[
+
 // ---- 位置类型（骨架自有；api.location.type v0 不支持）----
 // 对照 yacc.c：%locations 的 YYLTYPE。字节偏移区间，first 起 last 止。
 // 无论是否启用 %locations 都发射（trait 接口统一）；未启用时词法器填默认值。

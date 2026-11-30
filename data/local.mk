@@ -45,6 +45,12 @@ dist_skeletons_DATA +=                          \
   data/skeletons/d.m4                           \
   data/skeletons/lalr1.d
 
+# Experimental support for the Rust language (coreseekdev fork).
+dist_skeletons_DATA +=                          \
+  data/skeletons/rust-skel.m4                   \
+  data/skeletons/rust.m4                        \
+  data/skeletons/lalr1.rust
+
 m4sugardir = $(pkgdatadir)/m4sugar
 dist_m4sugar_DATA =                             \
   data/m4sugar/foreach.m4                       \
