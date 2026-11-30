@@ -7,7 +7,7 @@
 #   parse.error=custom,detailed
 # 契约（README-fork.md 详述）：
 #   - %define api.value.type {Type} 必须指定，Type: Clone + Default
-#   - $n 引用一次（所有权移动）；重复引用先绑定（let s = yy_rhs(1).clone()）
+#   - $n 引用一次（所有权移动）；重复引用先绑定（let yy_s = yy_rhs(1).clone()）
 #   - %lex-param 不透传：YyLexer 实现自持其参数
 #   - 位置类型固定 YyLoc { first, last }（字节偏移）
 
@@ -117,7 +117,7 @@ b4_output_begin([b4_parser_file_name])[
 // Skeleton: ]b4_skeleton[
 // Source grammar: ]m4_bpatsubst(b4_file_name, [^"\(.*\)"$], [\1])[. Do not edit.
 
-// ---- 用户前置代码（%code top / %code requires）----
+// ---- 用户前置代码（%code yy_top / %code requires）----
 ]b4_percent_code_get([[top]])[
 ]b4_percent_code_get([[requires]])[
 ]b4_user_pre_prologue[
@@ -168,9 +168,9 @@ macro_rules! idx { ($t:expr, $i:expr) => { $t@{$i@} } }
 // YYTRANSLATE(TOKEN-NUM)：外部码 -> 符号码（对照 yacc.c:669-683）。
 // C 原文：#define YYTRANSLATE(YYX)
 //   (0 <= (YYX) && (YYX) <= YYMAXUTOK ? yytranslate[YYX] : YYUNDEFTOK)
-fn yytranslate_(yyx: i32) -> usize {
-    if (0..=YYMAXUTOK).contains(&yyx) {
-        idx!(YYTRANSLATE, yyx as usize) as usize
+fn yytranslate_(yy_x: i32) -> usize {
+    if (0..=YYMAXUTOK).contains(&yy_x) {
+        idx!(YYTRANSLATE, yy_x as usize) as usize
     } else {
         ]b4_symbol(undef, number)[ as usize
     }
@@ -200,40 +200,40 @@ fn yyname_of(yystr: &str) -> String {
 //   len==2..=5 -> unexpected + 期望列表（格式串 YYCASE_(N)）
 #[allow(dead_code)]
 fn yy_expected_tokens(yystate: i32, yytoken_present: bool, yytoken: usize) -> Vec<String> {
-    let mut yyarg: Vec<String> = Vec::new();
+    let mut yy_arg_list: Vec<String> = Vec::new();
     if yytoken_present {
-        yyarg.push(yyname_of(idx!(YYTNAME, yytoken)));
-        let mut yycount: usize = 0;
+        yy_arg_list.push(yyname_of(idx!(YYTNAME, yytoken)));
+        let mut yy_count: usize = 0;
         let yyn = idx!(YYPACT, yystate as usize) as i32;
         if yyn != YYPACT_NINF {
-            // C：yyxbegin = -yyn（负 pact 起点技巧，避开 YYCHECK 负索引）。
-            let yyxbegin: i32 = if yyn < 0 { -yyn } else { 0 };
-            let yychecklim: i32 = YYLAST as i32 - yyn + 1;
-            let yyxend: i32 = if yychecklim < YYNTOKENS as i32 { yychecklim } else { YYNTOKENS as i32 };
-            let mut yyx = yyxbegin;
-            let mut overflow = false;
-            while yyx < yyxend {
-                let i = (yyx + yyn) as usize;
-                if idx!(YYCHECK, i) as i32 == yyx
-                    && yyx != ]b4_symbol(error, number)[
-                    && !yytable_value_is_error_(idx!(YYTABLE, i) as i32)
+            // C：yy_xbegin = -yyn（负 pact 起点技巧，避开 YYCHECK 负索引）。
+            let yy_xbegin: i32 = if yyn < 0 { -yyn } else { 0 };
+            let yy_checklim: i32 = YYLAST as i32 - yyn + 1;
+            let yy_xend: i32 = if yy_checklim < YYNTOKENS as i32 { yy_checklim } else { YYNTOKENS as i32 };
+            let mut yy_x = yy_xbegin;
+            let mut yy_overflow = false;
+            while yy_x < yy_xend {
+                let yy_i = (yy_x + yyn) as usize;
+                if idx!(YYCHECK, yy_i) as i32 == yy_x
+                    && yy_x != ]b4_symbol(error, number)[
+                    && !yytable_value_is_error_(idx!(YYTABLE, yy_i) as i32)
                 {
-                    if yycount == 4 {
-                        // C: yycount == yyargn -> return 0 -> 仅保留意外 token。
-                        overflow = true;
+                    if yy_count == 4 {
+                        // C: yy_count == yyargn -> return 0 -> 仅保留意外 token。
+                        yy_overflow = true;
                         break;
                     }
-                    yyarg.push(yyname_of(idx!(YYTNAME, yyx as usize)));
-                    yycount += 1;
+                    yy_arg_list.push(yyname_of(idx!(YYTNAME, yy_x as usize)));
+                    yy_count += 1;
                 }
-                yyx += 1;
+                yy_x += 1;
             }
-            if overflow {
-                yyarg.truncate(1);
+            if yy_overflow {
+                yy_arg_list.truncate(1);
             }
         }
     }
-    yyarg
+    yy_arg_list
 }
 
 // ---- 解析器入口 ----
@@ -266,7 +266,7 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
 
     // C 原文（256-291）三栈：yyssa/yyss/yyssp、yyvsa/yyvs/yyvsp、yylsa/yyls/yylsp。
     // Rust：Vec 三栈；YYINITDEPTH 为初始容量；YYMAXDEPTH 为上限
-    // （grow 对照 yacc.c:1727-1791；yyoverflow 用户路径与 YYSTACK_RELOCATE
+    // （grow 对照 yacc.c:1727-1791；yy_overflow 用户路径与 YYSTACK_RELOCATE
     // 由 Vec 自动增长取代，偏差记录于 README-fork.md）。
     let mut yys: Vec<i32> = Vec::with_capacity(YYINITDEPTH);
     let mut yyv: Vec<]b4_yystype[> = Vec::with_capacity(YYINITDEPTH);
@@ -378,9 +378,9 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
                 yylen = idx!(YYR2, yyn as usize) as usize;
                 let yyrule = yyn as usize;
                 // 取走 RHS 帧（所有权语义：槽位留 Default，见 README-fork.md）。
-                let split = yyv.len() - yylen;
-                let mut yyframe: Vec<]b4_yystype[> = yyv.drain(split..).collect();
-                let mut yyflocs: Vec<YyLoc> = yyl.drain(split..).collect();
+                let yy_split = yyv.len() - yylen;
+                let mut yyframe: Vec<]b4_yystype[> = yyv.drain(yy_split..).collect();
+                let mut yyflocs: Vec<YyLoc> = yyl.drain(yy_split..).collect();
                 // C 1928：yyval = yyvsp[1-yylen]（默认 $$ = $1）。
                 // yylen==0 时 C 读栈顶未定义值（undocumented），Java 取栈顶；
                 // Rust 干净起 Default（偏差记录于 README-fork.md）。
@@ -422,7 +422,7 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
                 // C 1945-1949：switch (yyn) { 用户动作 default: break; }（动作由动作宏发射）
                 match yyrule {
                 ]b4_user_actions[
-                    _ => {}
+                    yy__ => {}
                 }
                 // C 的 YYxxx 宏为立即 goto；这里经 Cell 在动作后派发（语义等价）。
                 match yyctl.get() {
@@ -434,17 +434,17 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
                 }
                 // C 1963-1967：YYPOPSTACK(yylen)；压 yyval/yyloc。
                 //   （值/位置已在帧中取走，这里补状态栈对齐并压入结果。）
-                let cut = yys.len() - yylen;
-                yys.truncate(cut);
+                let yy_cut = yys.len() - yylen;
+                yys.truncate(yy_cut);
                 yylen = 0;
                 yyv.push(yyval);
                 yyl.push(yyloc);
                 // C 1972-1978：goto 态计算（yypgoto/yycheck/yytable vs yydefgoto）。
                 let yylhs = (idx!(YYR1, yyrule) as i32 - YYNTOKENS as i32) as usize;
-                let top = *yys.last().unwrap();
-                let yyi = idx!(YYPGOTO, yylhs) as i32 + top;
+                let yy_top = *yys.last().unwrap();
+                let yyi = idx!(YYPGOTO, yylhs) as i32 + yy_top;
                 yystate = if yyi >= 0 && yyi <= YYLAST as i32
-                    && idx!(YYCHECK, yyi as usize) as i32 == top
+                    && idx!(YYCHECK, yyi as usize) as i32 == yy_top
                 {
                     idx!(YYTABLE, yyi as usize) as i32
                 } else {
@@ -470,20 +470,20 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
                     [[                    yyerror(&yylloc, "syntax error");]],
                     [verbose],
                     [[                    // verbose：期望集 + 格式串（对照 1418-1499 的 YYCASE_）。
-                    let a = yy_expected_tokens(yystate, yytoken_present, yytoken);
-                    let msg = match a.len() {
+                    let yy_a = yy_expected_tokens(yystate, yytoken_present, yytoken);
+                    let yy_msg = match yy_a.len() {
                         0 => "syntax error".to_string(),
-                        1 => format!("syntax error, unexpected {}", idx!(a, 0)),
+                        1 => format!("syntax error, unexpected {}", idx!(yy_a, 0)),
                         2 => format!("syntax error, unexpected {}, expecting {}",
-                                     idx!(a, 0), idx!(a, 1)),
+                                     idx!(yy_a, 0), idx!(yy_a, 1)),
                         3 => format!("syntax error, unexpected {}, expecting {} or {}",
-                                     idx!(a, 0), idx!(a, 1), idx!(a, 2)),
+                                     idx!(yy_a, 0), idx!(yy_a, 1), idx!(yy_a, 2)),
                         4 => format!("syntax error, unexpected {}, expecting {} or {} or {}",
-                                     idx!(a, 0), idx!(a, 1), idx!(a, 2), idx!(a, 3)),
-                        _ => format!("syntax error, unexpected {}, expecting {} or {} or {} or {}",
-                                     idx!(a, 0), idx!(a, 1), idx!(a, 2), idx!(a, 3), idx!(a, 4)),
+                                     idx!(yy_a, 0), idx!(yy_a, 1), idx!(yy_a, 2), idx!(yy_a, 3)),
+                        yy__ => format!("syntax error, unexpected {}, expecting {} or {} or {} or {}",
+                                     idx!(yy_a, 0), idx!(yy_a, 1), idx!(yy_a, 2), idx!(yy_a, 3), idx!(yy_a, 4)),
                     };
-                    yyerror(&yylloc, &msg);]],
+                    yyerror(&yylloc, &yy_msg);]],
                     [[                    // custom/detailed：前置检查已拒，防御性回退。
                     yyerror(&yylloc, "syntax error");]])[
                 }
@@ -505,8 +505,8 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
             Label::ErrorLab => {
                 yynerrs += 1;
                 // C 2077-2080：YYPOPSTACK(yylen)，不跑析构（值已在帧中）。
-                let cut = yys.len() - yylen;
-                yys.truncate(cut);
+                let yy_cut = yys.len() - yylen;
+                yys.truncate(yy_cut);
                 yylen = 0;
                 yystate = *yys.last().unwrap();
                 yylabel = Label::ErrLab1;
@@ -520,12 +520,12 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
                 loop {
                     yyn = idx!(YYPACT, yystate as usize) as i32;
                     if yyn != YYPACT_NINF {
-                        let i = (yyn + ]b4_symbol(error, number)[) as usize;
-                        if i <= YYLAST
-                            && idx!(YYCHECK, i) as i32 == ]b4_symbol(error, number)[
-                            && idx!(YYTABLE, i) > 0
+                        let yy_ei = (yyn + ]b4_symbol(error, number)[) as usize;
+                        if yy_ei <= YYLAST
+                            && idx!(YYCHECK, yy_ei) as i32 == ]b4_symbol(error, number)[
+                            && idx!(YYTABLE, yy_ei) > 0
                         {
-                            yyn = idx!(YYTABLE, i) as i32;
+                            yyn = idx!(YYTABLE, yy_ei) as i32;
                             break;
                         }
                     }
@@ -552,14 +552,14 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
 
     // -------- yyreturnlab（C 2163-2205）--------
     // C 2177：YYPOPSTACK(yylen)（YYABORT/ACCEPT 时当前规则不回收）。
-    let cut = yys.len().saturating_sub(yylen);
-    yys.truncate(cut);
-    yyv.truncate(cut);
-    yyl.truncate(cut);
+    let yy_cut = yys.len().saturating_sub(yylen);
+    yys.truncate(yy_cut);
+    yyv.truncate(yy_cut);
+    yyl.truncate(yy_cut);
     // C 2179-2184：清栈循环 yydestruct("Cleanup: popping")——Rust 的 truncate
     //   即 Drop（无 %destructor，偏差记录于 README-fork.md）。
     // C 2193-2201：释放增长栈/消息缓冲——Vec 自动。
-    let _ = yynerrs;
+    let yy__ = yynerrs;
     yyresult
 }
 

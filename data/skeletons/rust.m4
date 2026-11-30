@@ -79,16 +79,38 @@ m4_define([b4_integral_parser_table_define],
 # protocol pseudo-symbols (YYEOF/YYerror/YYUNDEF — codes the scanner
 # may return, see the YyLexer docs).  Single-character tokens (id
 # like '(') are ASCII literals; no const is emitted for them.
+# Definitions use raw identifiers (r#NAME): goyacc-style grammars
+# (TiDB) name tokens in lowercase, some of which collide with Rust
+# keywords (as/if/in/...).  Raw syntax is a no-op for non-keyword
+# names, and keyword-named tokens are referenced as r#NAME at use
+# sites.  (r#crate/r#self/r#Self/r#super remain illegal — complain
+# loudly if a grammar ever declares them.)
 m4_define([b4_token_enum],
 [b4_token_visible_if([$1],
   [m4_bmatch(b4_symbol([$1], [id]), [^'.*'$], [],
+    [m4_if(b4_symbol([$1], [id]), [crate], [],
+           b4_symbol([$1], [id]), [self], [],
+           b4_symbol([$1], [id]), [Self], [],
+           b4_symbol([$1], [id]), [super], [],
     [m4_format([[/// Token %s, to be returned by the scanner.
 #[allow(non_upper_case_globals)]
-pub const %s: i32 = %s;
+pub const r#%s: i32 = %s;
 ]],
                b4_symbol([$1], [tag]),
                b4_symbol([$1], [id]),
-               b4_symbol([$1], b4_api_token_raw_if([[number]], [[code]])))])])])
+               b4_symbol([$1], b4_api_token_raw_if([[number]], [[code]])))])])
+
+    /* raw-illegal 四名（crate/self/Self/super）：改用 <id>_ 后缀形态并显
+       式注释改名（使用侧按常量名检索即可）。 */
+    m4_format([[/// Token %s (renamed: raw-illegal "%s" -> "%s_").
+#[allow(non_upper_case_globals)]
+pub const %s_: i32 = %s;
+]],
+              b4_symbol([$1], [tag]),
+              b4_symbol([$1], [id]),
+              b4_symbol([$1], [id]),
+              b4_symbol([$1], [id]),
+              b4_symbol([$1], b4_api_token_raw_if([[number]], [[code]])))])])])
 
 
 # b4_token_enums
