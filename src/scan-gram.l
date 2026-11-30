@@ -38,6 +38,9 @@
 #define FLEX_PREFIX(Id) gram_ ## Id
 #include "src/flex-scanner.h"
 
+/* goyacc 兼容（coreseekdev fork）：vitess 的 %struct 块仅影响其 Go 代码
+   生成（辅助结构布局），与语法表无关。规则匹配头部 "{" 后由本函数深度
+   计数消费整块；正文按 vitess 现状不含引号/注释，未配平到 EOF 响亮报错。 */
 /* Work around a bug in flex 2.5.31.  See Debian bug 333231
    <https://bugs.debian.org/333231>.  */
 #undef gram_wrap
@@ -145,6 +148,7 @@ static void unexpected_newline (boundary, char const *);
     - epilogue (everything after the second %%).
     - predicate (code between '%?{' and '{' in middle section); */
 %x SC_PROLOGUE SC_BRACED_CODE SC_EPILOGUE SC_PREDICATE
+
  /* C and C++ comments in code. */
 %x SC_COMMENT SC_LINE_COMMENT
  /* Strings and characters in code. */
@@ -278,6 +282,38 @@ eqopt    ({sp}=)?
   "%token"                          return PERCENT_TOKEN;
   "%token-table"                    return BISON_DIRECTIVE (TOKEN_TABLE);
   "%type"                           return PERCENT_TYPE;
+  /* goyacc 兼容（coreseekdev fork）：%struct 为 vitess goyacc fork 的扩
+     展，仅影响其 Go 代码生成（辅助结构布局），与语法表无关——整块吞除。
+     正文为 Go 字段声明，可能含嵌套花括号（如 struct{}），用深度计数。 */
+  "%struct"[ \t]*"\{"              {
+    /* goyacc 兼容（coreseekdev fork）：vitess 的 %struct 块仅影响其 Go 代
+       码生成，与语法表无关——整块消费。input() 为 gram_lex 内可见的 flex
+       原语；正文按 vitess 现状不含引号/注释，未配平到 EOF 响亮报错。
+       手动消费的字符不计入 YY_USER_ACTION，需补位置游标（列值失真，字节
+       距离保持正确）。 */
+    int depth = 1;
+    char *p = yy_c_buf_p;
+    char c = yy_hold_char; /* 被 NUL 顶替的首个正文原字符 */
+    while (depth)
+      {
+        if (c == '\0')
+          {
+            complain (loc, complaint, _("unterminated %%struct block"));
+            break;
+          }
+        if (c == '{')
+          ++depth;
+        else if (c == '}')
+          --depth;
+        c = *++p;
+      }
+    ptrdiff_t consumed = p - yy_c_buf_p;
+    yy_hold_char = *p;   /* 恢复 flex 的保持字符协议：新读位置原字符入
+                            yy_hold_char，位置置 NUL，游标推进。 */
+    *p = '\0';
+    yy_c_buf_p = p;
+    scanner_cursor.byte += consumed;
+  }
   "%union"                          return PERCENT_UNION;
   "%verbose"                        return BISON_DIRECTIVE (VERBOSE);
   "%yacc"                           return PERCENT_YACC;

@@ -88,6 +88,41 @@ examples/rust-calc/run.sh
 - 规则号→产生式文本元数据（RULE_TEXT）：bison m4 层无现成数据，动作臂注释
   `// lhs: rhs` 已携带；独立元数据表列 v1。
 
+
+## goyacc 兼容（P2 MySQL 路线，2026-11-30）
+
+实证盘点（两文件喂 stock bison 3.8.2）：
+- **TiDB parser.y（v8.5.0）零 patch 直接全过**——指令集全标准。
+- vitess sql.y 仅两处差距：① `%type` 重复声明（goyacc 宽容覆盖、bison 报
+  error）；② `%struct { ... }` 块（vitess goyacc fork 的 Go 代码生成辅助
+  结构，与语法表无关）。
+
+fork patch（已构建验证）：
+1. `src/symtab.c` symbol_type_set：重复 `%type` 从 error 降级为警告，**后
+   声明覆盖**（yacc/goyacc 传统语义）。
+2. `src/scan-gram.l`：新增 `"%struct"[ 	]*"\{"` 规则，正文由动作内深度
+   计数消费（`input()` 原语 + flex 缓冲协议 yy_c_buf_p/yy_hold_char 手动
+   推进，字节位置保持正确）；未配平到 EOF 响亮报 "unterminated %struct
+   block"。**注意 flex 细节**：条件块 `<SS>{ ... }` 内的模式花括号必须
+   转义（`"\{"`/`"\}"`、`[^{}\}]+`），裸花括号会令块界错位/规则不可达。
+
+构建记录（首次从 git 构建本 fork）：
+- 子模块 .gitmodules URL 改 SSH 镜像（git@github.com:coreutils/gnulib.git、
+  git@github.com:autotools-mirror/autoconf.git；savannah git:// 拉不动）。
+- gettext ≥0.23 已移除 autopoint：装 gettext 后以 no-op 垫片
+  /usr/local/bin/autopoint 替代；`runtime-po/Makefile.in.in` 与
+  `po/Makefile.in.in` 取自 /usr/share/gettext/po/（0.23 仍自带模板）。
+- src/parse-gram.c/.h（自举鸡生蛋）以官方 release tarball 种子；
+  src/scan-gram.c 以 `flex scan-gram.l` 手工生成（%option outfile 落
+  lex.yy.c 后改名）。
+- 安装：`make -k install` 的 po 环节弃用（0.23 模板与 3.8.2 变量约定不
+  匹配），手工装 src/bison + data（data/m4sugar 软链需 `cp -rL` 解引用）
+  到 /usr/local/bison-fork。
+- 验证：`/usr/local/bison-fork/bin/bison -L rust -o out.rs adapt.y`——
+  TiDB 适配版直出 42410 行 Rust ✓；vitess 含 %struct+重复 %type 全过
+  （3 个 shift/reduce 冲突警告为 goyacc→bison 的固有序言差异，属 P2 语法
+  审阅项）。
+
 ## 后续路线
 
 1. **PG 适配**（dendro-parse P1 换装）：vendored gram.y 删 %union→api.value.type

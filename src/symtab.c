@@ -423,8 +423,17 @@ symbol_type_set (symbol *sym, uniqstr type_name, location loc)
     {
       tag_seen = true;
       if (sym->content->type_name)
-        complain_symbol_redeclared (sym, "%type",
-                                    sym->content->type_loc, loc);
+        {
+          /* goyacc 兼容（coreseekdev fork）：重复 %type 从 error 降级为警
+             告，后声明覆盖——yacc/goyacc 系按声明顺序 set 的传统语义。
+             vitess sql.y 等 goyacc 语法依赖此宽容度（goyacc 对重复 %type
+             静默覆盖）。 */
+          complain (&loc, Wother,
+                    _("%%type redeclaration for %s: keeping the last one"),
+                    sym->tag);
+          sym->content->type_name = type_name;
+          sym->content->type_loc = loc;
+        }
       else
         {
           uniqstr_assert (type_name);
