@@ -147,15 +147,418 @@ pub const YYLAST: usize = ]b4_last[;
 pub const YYPACT_NINF: i32 = ]b4_pact_ninf[;
 pub const YYTABLE_NINF: i32 = ]b4_table_ninf[;
 pub const YYEMPTY: i32 = -2;
+pub const YYMAXUTOK: i32 = ]b4_code_max[;
 pub const YYINITDEPTH: usize = ]b4_stack_depth_init[;
 pub const YYMAXDEPTH: usize = ]b4_stack_depth_max[;
 // ---- 词法器接口（pure 形态：对应 PG 的 yylex 与 &yylval/&yylloc 签名）----
-// 返回值：外部 token 码（具名 token 用上方 pub const；单字符为 ASCII 码）。
-// 0 或负数 = 输入结束（EOF）；返回 error-token 码（1）表示词法器已报错。
+// 返回值协议（对照 yacc.c）：
+//   YYEOF(0) 或负数 = 输入结束；
+//   YYerror = 词法器已报错，解析器直接进入恢复（yacc.c:1848 特路）；
+//   其余 = 具名 token 的 pub const 或单字符的 ASCII 码。
 pub trait YyLexer { fn lex(&mut self, lval: &mut ]b4_yystype[, lloc: &mut YyLoc) -> i32; }][
 
+
+// ---- 索引辅助：集中方括号转义（@{ @} 经 scan-skel 变为 [ ]）----
+macro_rules! idx { ($t:expr, $i:expr) => { $t@{$i@} } }
+
+// YYTRANSLATE(TOKEN-NUM)：外部码 -> 符号码（对照 yacc.c:669-683）。
+// C 原文：#define YYTRANSLATE(YYX)
+//   (0 <= (YYX) && (YYX) <= YYMAXUTOK ? yytranslate[YYX] : YYUNDEFTOK)
+fn yytranslate_(yyx: i32) -> usize {
+    if (0..=YYMAXUTOK).contains(&yyx) {
+        idx!(YYTRANSLATE, yyx as usize) as usize
+    } else {
+        ]b4_symbol(undef, number)[ as usize
+    }
+}
+
+// yytable_value_is_error（对照 yacc.c 的同名判定）。
+// （simple 模式下不参与解析，dead_code 放行属预期。）
+#[allow(dead_code)]
+fn yytable_value_is_error_(yyv: i32) -> bool { yyv == YYTABLE_NINF }
+
+// yytnamerr：剥 YYTNAME 条目的引号（对照 yacc.c verbose 的 yytnamerr；
+// C 另处理反斜杠转义，此处实现其主干语义）。
+#[allow(dead_code)]
+fn yyname_of(yystr: &str) -> String {
+    if yystr.starts_with('"') && yystr.len() >= 2 {
+        yystr[1..yystr.len() - 1].replace("\\\\", "\\")
+    } else {
+        yystr.to_string()
+    }
+}
+
+// 期望集收集（对照 yacc.c 的 yy_syntax_error_arguments 1355-1406 +
+// yypcontext_expected_tokens 1165-1228）。返回值语义与 C 逐字对应：
+//   空 vec     -> 无 lookahead（"syntax error"）
+//   len==1     -> 仅意外 token（期望超过 4 个时按 C 语义丢弃期望列表：
+//                 expected_tokens 以 yyargn-1=4 为容量，溢出返回 0）
+//   len==2..=5 -> unexpected + 期望列表（格式串 YYCASE_(N)）
+#[allow(dead_code)]
+fn yy_expected_tokens(yystate: i32, yytoken_present: bool, yytoken: usize) -> Vec<String> {
+    let mut yyarg: Vec<String> = Vec::new();
+    if yytoken_present {
+        yyarg.push(yyname_of(idx!(YYTNAME, yytoken)));
+        let mut yycount: usize = 0;
+        let yyn = idx!(YYPACT, yystate as usize) as i32;
+        if yyn != YYPACT_NINF {
+            // C：yyxbegin = -yyn（负 pact 起点技巧，避开 YYCHECK 负索引）。
+            let yyxbegin: i32 = if yyn < 0 { -yyn } else { 0 };
+            let yychecklim: i32 = YYLAST as i32 - yyn + 1;
+            let yyxend: i32 = if yychecklim < YYNTOKENS as i32 { yychecklim } else { YYNTOKENS as i32 };
+            let mut yyx = yyxbegin;
+            let mut overflow = false;
+            while yyx < yyxend {
+                let i = (yyx + yyn) as usize;
+                if idx!(YYCHECK, i) as i32 == yyx
+                    && yyx != ]b4_symbol(error, number)[
+                    && !yytable_value_is_error_(idx!(YYTABLE, i) as i32)
+                {
+                    if yycount == 4 {
+                        // C: yycount == yyargn -> return 0 -> 仅保留意外 token。
+                        overflow = true;
+                        break;
+                    }
+                    yyarg.push(yyname_of(idx!(YYTNAME, yyx as usize)));
+                    yycount += 1;
+                }
+                yyx += 1;
+            }
+            if overflow {
+                yyarg.truncate(1);
+            }
+        }
+    }
+    yyarg
+}
+
 // ---- 解析器入口 ----
-// 对照 yacc.c 的 yyparse。返回值：0 = 接受，1 = YYABORT/语法错误终止，2 = 内存耗尽。
+// 对照 yacc.c 的 yyparse（1639-2209）。返回值：0 = 接受，1 = YYABORT，2 = 内存耗尽。
+// 方括号经 idx!/@@} 转义；花括号字面。
+// 动作模板统一消费这些绑定；无动作语法下按 v0 契约放行命名告警。
+#[allow(unused_variables, unused_mut, unused_assignments, unused_macros)]
+pub fn yyparse<L: YyLexer>(lexer: &mut L,
+                           yyerror: &mut dyn FnMut(&YyLoc, &str)]b4_parse_param_decl[) -> i32 {
+    // ErrorLab 仅经动作中的 YYERROR 到达（无动作语法下 dead_code 放行）。
+    #[derive(Clone, Copy, PartialEq)]
+    #[allow(dead_code)]
+    enum Label { NewState, Backup, Default_, Reduce, ErrLab, ErrorLab, ErrLab1 }
+
+    // C 原文（1651-1674）：
+    //   int yychar; yytoken = empty-kind; int yyn; int yyresult;
+    //   YYSTYPE yyval; YYLTYPE yyloc; int yylen = 0; int yyerrstatus; int yynerrs;
+    // Cell：动作内的同名闭包（yyerrok 等）需要共享可变性（对照 C 宏）。
+    let yychar = ::std::cell::Cell::new(YYEMPTY);
+    let mut yytoken: usize = 0;
+    let mut yytoken_present = false;
+    let mut yyn: i32 = 0;
+    let mut yyresult: i32 = 2;
+    let mut yylen: usize = 0;
+    let yyerrstatus = ::std::cell::Cell::new(0i32);
+    let mut yynerrs: i32 = 0;
+    let mut yystate: i32 = 0;
+    let mut yylval: ]b4_yystype[ = Default::default();
+    let mut yylloc: YyLoc = YyLoc::default();
+
+    // C 原文（256-291）三栈：yyssa/yyss/yyssp、yyvsa/yyvs/yyvsp、yylsa/yyls/yylsp。
+    // Rust：Vec 三栈；YYINITDEPTH 为初始容量；YYMAXDEPTH 为上限
+    // （grow 对照 yacc.c:1727-1791；yyoverflow 用户路径与 YYSTACK_RELOCATE
+    // 由 Vec 自动增长取代，偏差记录于 README-fork.md）。
+    let mut yys: Vec<i32> = Vec::with_capacity(YYINITDEPTH);
+    let mut yyv: Vec<]b4_yystype[> = Vec::with_capacity(YYINITDEPTH);
+    let mut yyl: Vec<YyLoc> = Vec::with_capacity(YYINITDEPTH);
+    yys.push(yystate);
+    yyv.push(Default::default());
+    yyl.push(YyLoc::default());
+
+    // C 原文（1695-1701）：%initial-action 展开；yyvsp[0] = yylval; yylsp[0] = yylloc。
+    ]b4_user_initial_action[
+    *yyv.last_mut().unwrap() = yylval.clone();
+    *yyl.last_mut().unwrap() = yylloc;
+
+    let mut yylabel = Label::NewState;
+    'yystate_machine: loop {
+        match yylabel {
+            // -------- yynewstate/yysetstate（C 1707-1800）--------
+            // C：*yyssp = yystate（1723）；栈满检查（1727-1791）；
+            //    yystate == YYFINAL -> YYACCEPT（1795-97，无条件检查）。
+            Label::NewState => {
+                if yys.len() > YYMAXDEPTH {
+                    // C 1790-1791 + 2154-2160：达上限仍满 -> "memory exhausted"。
+                    yyerror(&yylloc, "memory exhausted");
+                    yyresult = 2;
+                    break 'yystate_machine;
+                }
+                yys.push(yystate);
+                if yystate as usize == YYFINAL {
+                    yyresult = 0;
+                    break 'yystate_machine;
+                }
+                yylabel = Label::Backup;
+            }
+
+            // -------- yybackup（C 1802-1900）--------
+            Label::Backup => {
+                // C 1810-1812：yyn = yypact[yystate]；default 值 -> yydefault。
+                yyn = idx!(YYPACT, yystate as usize) as i32;
+                if yyn == YYPACT_NINF {
+                    yylabel = Label::Default_;
+                    continue 'yystate_machine;
+                }
+                // C 1817-1840：无 lookahead 则读一个 token。
+                if yychar.get() == YYEMPTY {
+                    yychar.set(lexer.lex(&mut yylval, &mut yylloc));
+                    yytoken_present = false;
+                }
+                // C 1842-1847：yychar <= eof-code -> EOF。
+                if yychar.get() <= ]b4_symbol(eof, code)[ {
+                    yychar.set(]b4_symbol(eof, code)[);
+                    yytoken = ]b4_symbol(eof, number)[ as usize;
+                    yytoken_present = true;
+                // C 1848-1858：scanner 报 error -> 不留 lookahead，直入恢复。
+                } else if yychar.get() == ]b4_symbol(error, code)[ {
+                    yychar.set(YYEMPTY);
+                    yylabel = Label::ErrLab1;
+                    continue 'yystate_machine;
+                } else {
+                    yytoken = yytranslate_(yychar.get());
+                    yytoken_present = true;
+                }
+                // C 1867-1873：yyn += yytoken；越界/check 不符 -> yydefault。
+                yyn += yytoken as i32;
+                if yyn < 0
+                    || yyn > YYLAST as i32
+                    || idx!(YYCHECK, yyn as usize) as i32 != yytoken as i32
+                {
+                    yylabel = Label::Default_;
+                    continue 'yystate_machine;
+                }
+                // C 1874-1882：yyn = yytable[yyn]；<=0 -> error/reduce。
+                yyn = idx!(YYTABLE, yyn as usize) as i32;
+                if yyn <= 0 {
+                    if yyn == YYTABLE_NINF {
+                        yylabel = Label::ErrLab;
+                        continue 'yystate_machine;
+                    }
+                    yyn = -yyn;
+                    yylabel = Label::Reduce;
+                    continue 'yystate_machine;
+                }
+                // C 1884-1887：shift 递减 yyerrstatus（三 token 规则递减点）。
+                if yyerrstatus.get() > 0 {
+                    yyerrstatus.set(yyerrstatus.get() - 1);
+                }
+                // C 1889-1900：shift：压值/位置（yyvsp = yylval 是拷贝，
+                //   yylval 保持到词法器下次覆写——不可用 take！），清 lookahead。
+                yystate = yyn;
+                yyv.push(yylval.clone());
+                yyl.push(yylloc);
+                yychar.set(YYEMPTY);
+                yytoken_present = false;
+                yylabel = Label::NewState;
+            }
+
+            // -------- yydefault（C 1903-1910）--------
+            Label::Default_ => {
+                yyn = idx!(YYDEFACT, yystate as usize) as i32;
+                if yyn == 0 {
+                    yylabel = Label::ErrLab;
+                    continue 'yystate_machine;
+                }
+                yylabel = Label::Reduce;
+            }
+
+            // -------- yyreduce（C 1913-1980）--------
+            Label::Reduce => {
+                // C 1918：yylen = yyr2[yyn]。
+                yylen = idx!(YYR2, yyn as usize) as usize;
+                let yyrule = yyn as usize;
+                // 取走 RHS 帧（所有权语义：槽位留 Default，见 README-fork.md）。
+                let split = yyv.len() - yylen;
+                let mut yyframe: Vec<]b4_yystype[> = yyv.drain(split..).collect();
+                let mut yyflocs: Vec<YyLoc> = yyl.drain(split..).collect();
+                // C 1928：yyval = yyvsp[1-yylen]（默认 $$ = $1）。
+                // yylen==0 时 C 读栈顶未定义值（undocumented），Java 取栈顶；
+                // Rust 干净起 Default（偏差记录于 README-fork.md）。
+                let mut yyval: ]b4_yystype[ = if yylen > 0 { idx!(yyframe, 0).clone() }
+                                             else { Default::default() };
+                // C 1930-1933：YYLLOC_DEFAULT(yyloc, yylsp - yylen, yylen) 默认语义。
+                let mut yyloc: YyLoc = if yylen > 0 {
+                    YyLoc { first: idx!(yyflocs, 0).first, last: idx!(yyflocs, yylen - 1).last }
+                } else {
+                    yylloc
+                };
+                // $n / @@n 由 rust.m4 的取值/位置宏直接展开为帧访问；
+                // 所有权语义：每个 $n 引用取走槽位（重复引用需先绑定）。
+                // 动作内可用的控制流接口（对照 C 预处理器宏；Cell 共享可变性）。
+                // C 原文：yyerrok=yyerrstatus=0(745)；yyclearin=yychar=empty(746)；
+                //   YYRECOVERING=!!yyerrstatus(754)；YYACCEPT(748)/YYABORT(749)/
+                //   YYERROR(750->yyerrorlab)/YYNOMEM(751)。YYBACKUP v0 不支持。
+                #[derive(Clone, Copy, PartialEq)]
+                enum Ctl { None, Accept, Abort, Error, NoMem }
+                let yyctl = ::std::cell::Cell::new(Ctl::None);
+                #[allow(non_snake_case)]
+                let yyerrok = || yyerrstatus.set(0);
+                #[allow(non_snake_case)]
+                let yyclearin = || yychar.set(YYEMPTY);
+                #[allow(non_snake_case)]
+                let YYRECOVERING = || yyerrstatus.get() != 0;
+                #[allow(non_snake_case)]
+                let YYACCEPT = || yyctl.set(Ctl::Accept);
+                #[allow(non_snake_case)]
+                let YYABORT = || yyctl.set(Ctl::Abort);
+                #[allow(non_snake_case)]
+                let YYERROR = || yyctl.set(Ctl::Error);
+                #[allow(non_snake_case)]
+                let YYNOMEM = || yyctl.set(Ctl::NoMem);
+                #[allow(non_snake_case)]
+                let YYBACKUP = || {
+                    panic!("YYBACKUP is not supported by the Rust skeleton (v0)")
+                };
+                // C 1945-1949：switch (yyn) { 用户动作 default: break; }（动作由动作宏发射）
+                match yyrule {
+                ]b4_user_actions[
+                    _ => {}
+                }
+                // C 的 YYxxx 宏为立即 goto；这里经 Cell 在动作后派发（语义等价）。
+                match yyctl.get() {
+                    Ctl::None => {}
+                    Ctl::Accept => { yyresult = 0; break 'yystate_machine; }
+                    Ctl::Abort => { yyresult = 1; break 'yystate_machine; }
+                    Ctl::Error => { yylabel = Label::ErrorLab; continue 'yystate_machine; }
+                    Ctl::NoMem => { yyresult = 2; break 'yystate_machine; }
+                }
+                // C 1963-1967：YYPOPSTACK(yylen)；压 yyval/yyloc。
+                //   （值/位置已在帧中取走，这里补状态栈对齐并压入结果。）
+                let cut = yys.len() - yylen;
+                yys.truncate(cut);
+                yylen = 0;
+                yyv.push(yyval);
+                yyl.push(yyloc);
+                // C 1972-1978：goto 态计算（yypgoto/yycheck/yytable vs yydefgoto）。
+                let yylhs = (idx!(YYR1, yyrule) as i32 - YYNTOKENS as i32) as usize;
+                let top = *yys.last().unwrap();
+                let yyi = idx!(YYPGOTO, yylhs) as i32 + top;
+                yystate = if yyi >= 0 && yyi <= YYLAST as i32
+                    && idx!(YYCHECK, yyi as usize) as i32 == top
+                {
+                    idx!(YYTABLE, yyi as usize) as i32
+                } else {
+                    idx!(YYDEFGOTO, yylhs) as i32
+                };
+                yylabel = Label::NewState;
+            }
+
+            // -------- yyerrlab（C 1983-2064）--------
+            Label::ErrLab => {
+                // C 1989：刷新 yytoken（用户动作可能改过 yychar）。
+                if yychar.get() != YYEMPTY {
+                    yytoken = yytranslate_(yychar.get());
+                    yytoken_present = true;
+                } else {
+                    yytoken_present = false;
+                }
+                // C 1991-2039：不在恢复中才报错（parse.error 模式分派）。
+                if yyerrstatus.get() == 0 {
+                    yynerrs += 1;
+                ]b4_parse_error_bmatch(
+                    [simple],
+                    [[                    yyerror(&yylloc, "syntax error");]],
+                    [verbose],
+                    [[                    // verbose：期望集 + 格式串（对照 1418-1499 的 YYCASE_）。
+                    let a = yy_expected_tokens(yystate, yytoken_present, yytoken);
+                    let msg = match a.len() {
+                        0 => "syntax error".to_string(),
+                        1 => format!("syntax error, unexpected {}", idx!(a, 0)),
+                        2 => format!("syntax error, unexpected {}, expecting {}",
+                                     idx!(a, 0), idx!(a, 1)),
+                        3 => format!("syntax error, unexpected {}, expecting {} or {}",
+                                     idx!(a, 0), idx!(a, 1), idx!(a, 2)),
+                        4 => format!("syntax error, unexpected {}, expecting {} or {} or {}",
+                                     idx!(a, 0), idx!(a, 1), idx!(a, 2), idx!(a, 3)),
+                        _ => format!("syntax error, unexpected {}, expecting {} or {} or {} or {}",
+                                     idx!(a, 0), idx!(a, 1), idx!(a, 2), idx!(a, 3), idx!(a, 4)),
+                    };
+                    yyerror(&yylloc, &msg);]],
+                    [[                    // custom/detailed：前置检查已拒，防御性回退。
+                    yyerror(&yylloc, "syntax error");]])[
+                }
+                // C 2043-2060：恢复中且 yyerrstatus==3 -> 该 lookahead 救不回：
+                //   EOF -> YYABORT；非 EMPTY -> 丢弃 lookahead（yydestruct 点）。
+                if yyerrstatus.get() == 3 {
+                    if yychar.get() == ]b4_symbol(eof, code)[ {
+                        yyresult = 1;
+                        break 'yystate_machine;
+                    } else if yychar.get() != YYEMPTY {
+                        yychar.set(YYEMPTY);
+                        yytoken_present = false;
+                    }
+                }
+                yylabel = Label::ErrLab1;
+            }
+
+            // -------- yyerrorlab（C 2067-2083，YYERROR 专用）--------
+            Label::ErrorLab => {
+                yynerrs += 1;
+                // C 2077-2080：YYPOPSTACK(yylen)，不跑析构（值已在帧中）。
+                let cut = yys.len() - yylen;
+                yys.truncate(cut);
+                yylen = 0;
+                yystate = *yys.last().unwrap();
+                yylabel = Label::ErrLab1;
+            }
+
+            // -------- yyerrlab1（C 2086-2135）--------
+            Label::ErrLab1 => {
+                // C 2090：yyerrstatus = 3（三 token 规则置位点）。
+                yyerrstatus.set(3);
+                // C 2093-2117：pop 直到当前态能 shift error；栈底不能 -> YYABORT。
+                loop {
+                    yyn = idx!(YYPACT, yystate as usize) as i32;
+                    if yyn != YYPACT_NINF {
+                        let i = (yyn + ]b4_symbol(error, number)[) as usize;
+                        if i <= YYLAST
+                            && idx!(YYCHECK, i) as i32 == ]b4_symbol(error, number)[
+                            && idx!(YYTABLE, i) > 0
+                        {
+                            yyn = idx!(YYTABLE, i) as i32;
+                            break;
+                        }
+                    }
+                    if yys.len() == 1 {
+                        // C 2108-2109。
+                        yyresult = 1;
+                        break 'yystate_machine;
+                    }
+                    // C 2111-2116：yydestruct("Error: popping") + YYPOPSTACK(1)
+                    //   —— Rust：出栈即 Drop（无 %destructor，README 偏差账）。
+                    yys.pop();
+                    yyv.pop();
+                    yyl.pop();
+                    yystate = *yys.last().unwrap();
+                }
+                // C 2121-2135：shift error token（值为占位）。
+                yyv.push(yylval.clone());
+                yyl.push(yylloc);
+                yystate = yyn;
+                yylabel = Label::NewState;
+            }
+        }
+    }
+
+    // -------- yyreturnlab（C 2163-2205）--------
+    // C 2177：YYPOPSTACK(yylen)（YYABORT/ACCEPT 时当前规则不回收）。
+    let cut = yys.len().saturating_sub(yylen);
+    yys.truncate(cut);
+    yyv.truncate(cut);
+    yyl.truncate(cut);
+    // C 2179-2184：清栈循环 yydestruct("Cleanup: popping")——Rust 的 truncate
+    //   即 Drop（无 %destructor，偏差记录于 README-fork.md）。
+    // C 2193-2201：释放增长栈/消息缓冲——Vec 自动。
+    let _ = yynerrs;
+    yyresult
+}
+
 ]b4_percent_code_get([[provides]])[
 ]b4_percent_code_get[
 ]b4_epilogue[

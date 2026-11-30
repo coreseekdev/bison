@@ -75,21 +75,20 @@ m4_define([b4_integral_parser_table_define],
 
 # b4_token_enum(TOKEN-NUM)
 # ------------------------
-# A Rust `pub const` for each *named* visible token, except:
-#  - the pseudo-symbols 0/1/2 (EOF / error / undef) — their codes are
-#    protocol constants documented on YyLexer (0 = EOF; 1 = error);
-#  - single-character tokens (id like '(') — their external code is the
-#    ASCII value, returned directly by the lexer.
+# A Rust `pub const` for each visible token, including the three
+# protocol pseudo-symbols (YYEOF/YYerror/YYUNDEF — codes the scanner
+# may return, see the YyLexer docs).  Single-character tokens (id
+# like '(') are ASCII literals; no const is emitted for them.
 m4_define([b4_token_enum],
-[m4_if(m4_eval($1 > 2), 1,
-  [b4_token_visible_if([$1],
-    [m4_bmatch(b4_symbol([$1], [id]), [^'.*'$], [],
-      [m4_format([[/// Token %s, to be returned by the scanner.
+[b4_token_visible_if([$1],
+  [m4_bmatch(b4_symbol([$1], [id]), [^'.*'$], [],
+    [m4_format([[/// Token %s, to be returned by the scanner.
+#[allow(non_upper_case_globals)]
 pub const %s: i32 = %s;
 ]],
-                 b4_symbol([$1], [tag]),
-                 b4_symbol([$1], [id]),
-                 b4_symbol([$1], b4_api_token_raw_if([[number]], [[code]])))])])])])
+               b4_symbol([$1], [tag]),
+               b4_symbol([$1], [id]),
+               b4_symbol([$1], b4_api_token_raw_if([[number]], [[code]])))])])])
 
 
 # b4_token_enums
@@ -154,10 +153,10 @@ m4_define([b4_lhs_value],
 # b4_rhs_data(RULE-LENGTH, POS)
 # -----------------------------
 # Position POS (1-based) of a rule whose RHS has RULE-LENGTH symbols.
-# The value frame (yyframe) was taken off the stack before the action ran;
-# yy_rhs() moves the slot out (leaving Default behind).
+# Expands INLINE to a take of the frame slot (leaving Default behind):
+# adapted grammars keep writing $1/$3 like C; each reference consumes once.
 m4_define([b4_rhs_data],
-[yy_rhs($2)])
+[::std::mem::take(&mut yyframe@{($2) - 1@})])
 
 
 # b4_rhs_value(RULE-LENGTH, POS, SYMBOL-NUM, [TYPE])
@@ -177,7 +176,7 @@ m4_define([b4_lhs_location],
 # ---------------------------------
 # Expansion of @POS.  Locations live in the parallel frame; YyLoc is Copy.
 m4_define([b4_rhs_location],
-[yy_floc($2)])
+[yyflocs@{($2) - 1@}])
 
 
 # b4_lex_param
@@ -209,25 +208,37 @@ m4_define([b4_param_decl], [, $1])
 m4_define([b4_remove_comma], [m4_ifval(m4_quote($1), [$1, ], [])m4_shift2($@)])
 
 
+
+# b4_case(ID, CODE, [COMMENTS])
+# -----------------------------
+# 动作臂：N => { ... }，COMMENTS 为规则文本（LHS: RHS）注释。
+# 动作文本由 scan-code 处理（$n 已转为取值宏调用），raw [ ] 在 Rust 侧合法。
+# 注：output.c 给动作文本额外包了一层 [ ]（内嵌 b4_syncline）；m4_unquote
+# 剥掉它，使动作文本中的控制流宏（YYERROR/yyclearin/yyerrok...）得以展开
+# ——C 骨架靠 C 预处理器宏实现同一目的。
+m4_define([b4_case],
+[                $1 => {m4_ifval([$3], [ // $3])dnl
+m4_unquote([$2])
+                }])
+
+
+# b4_predicate_case(LABEL, CONDITIONS)
+# ------------------------------------
+# 谓词规则：条件不成立 -> YYERROR（进恢复）。
+m4_define([b4_predicate_case],
+[                $1 => {
+                if !(m4_unquote([$2])) {
+                    yylabel = Label::ErrorLab;
+                    continue 'yystate_machine;
+                }
+                }])
+
 ## ------------------------ ##
 ## Control flow in actions. ##
 ## ------------------------ ##
 
-# User actions are emitted inline inside yyparse's state-machine loop
-# (labelled 'yystate_machine), so control-flow tokens expand to plain Rust
-# statements — no macro-hygiene involved.  m4 expands these tokens inside
-# unquoted action text; a bare occurrence inside a comment/string may be
-# rewritten — adapted grammars should avoid that (README-fork.md).
-
-# YYACCEPT/YYABORT/YYNOMEM leave the loop; the epilogue after the loop is
-# yyreturnlab (cleanup + return yyresult), mirroring yacc.c's gotos.
-m4_define([YYACCEPT],  [{ yyresult = 0; break 'yystate_machine; }])
-m4_define([YYABORT],   [{ yyresult = 1; break 'yystate_machine; }])
-m4_define([YYNOMEM],   [{ yyresult = 2; break 'yystate_machine; }])
-# YYERROR joins the recovery path (yyerrorlab).
-m4_define([YYERROR],   [{ yylabel = Label::YYErrorLab; continue 'yystate_machine; }])
-m4_define([YYRECOVERING], [(yyerrstatus != 0)])
-m4_define([yyclearin], [{ yychar = YYEMPTY; }])
-m4_define([yyerrok],   [{ yyerrstatus = 0; }])
-# v0: loud failure — report at rustc time.
-m4_define([YYBACKUP],  [{ ::std::compile_error!("YYBACKUP is not supported by the Rust skeleton (v0)"); }])
+# 对照 C 的预处理器宏（YYACCEPT/YYABORT/YYERROR/YYNOMEM/yyerrok/yyclearin/
+# YYRECOVERING/YYBACKUP）。动作文本被 output.c 的嵌套引号保护，m4 宏在
+# 其中不展开（C 骨架靠 C 预处理器宏，Rust 侧由 lalr1.rust 注入 Cell+闭包
+# 同名实现：动作里直接写 yyerrok(); / YYERROR(); 等，语义与 C 一致）。
+# YYBACKUP v0 不支持（PG 不用）——见 lalr1.rust 的闭包区注释。
