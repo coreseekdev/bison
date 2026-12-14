@@ -10,6 +10,9 @@
 #   - $n 引用一次（所有权移动）；重复引用先绑定（let yy_s = yy_rhs(1).clone()）
 #   - %lex-param 不透传：YyLexer 实现自持其参数
 #   - 位置类型固定 YyLoc { first, last }（字节偏移）
+# PA9（帧缩小）：每条含动作的规则发射为模块级 #[inline(never)] 子函数
+#   yyaction_N（动作文本逐字节内嵌），yyparse 帧恒定不随动作数增长；
+#   %parse-param 逐参转发进子函数。详见 rust.m4「Action sub-functions」。
 
 # This program is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -236,6 +239,29 @@ fn yy_expected_tokens(yystate: i32, yytoken_present: bool, yytoken: usize) -> Ve
     yy_arg_list
 }
 
+// ---- 动作控制流协议（PA9：提升到模块级，动作子函数与 yyparse 共用）----
+// C 原文：YYACCEPT(748)/YYABORT(749)/YYERROR(750->yyerrorlab)/YYNOMEM(751)
+// 为立即 goto；动作子函数内由同名闭包写 Ctl 经返回值带回，yyparse 在 match
+// 后统一派发（v0 语义不变）。
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+enum Ctl { None, Accept, Abort, Error, NoMem }
+
+// ---- 动作子函数（PA9 帧缩小工程，ARCH PA9 全力缩小 stack size）----
+// 每条含动作的规则发射一个模块级 #[inline(never)] fn yyaction_N：yyparse 自身
+// 帧只含 LALR 栈机状态（常数大小，不随含动作规则数线性增长），各动作的局部
+// 绑定/中间值活在各子函数自己的小帧里（与单条动作成正比）。动作文本（scan-code
+// 展开后）逐字节原样内嵌——同一份动作 muscle 经 pushdef 换装 case 宏跑两遍：
+// 此遍发射函数体，yyparse 的 match 臂发射调用+回写。谓词规则不子函数化：
+// 条件失败须直跳 ErrorLab，仍留在 yyparse 内联臂。
+// 子函数上下文（对照 yacc.c 动作可见面）：yyframe/yyflocs 为 RHS 值/位置帧
+// （$N = mem::take 所有权语义不变）、yyloc_in 为 YYLLOC_DEFAULT 合并后的
+// @@$ 初值（动作经 yyloc 读改后随返回值带回）、yyerrstatus/yychar 供
+// yyerrok/yyclearin/YYRECOVERING、yyerror 与 %parse-param 逐参转发；
+// 返回 (yyval, yyloc, Ctl)。
+]m4_pushdef([b4_case], [b4_action_subfn_case($1, $2, $3, m4_dquote(b4_subfn_parse_param_decls(b4_parse_param)))])dnl
+b4_user_actions[]m4_popdef([b4_case])[
+
 // ---- 解析器入口 ----
 // 对照 yacc.c 的 yyparse（1639-2209）。返回值：0 = 接受，1 = YYABORT，2 = 内存耗尽。
 // 方括号经 idx!/@@} 转义；花括号字面。
@@ -394,35 +420,31 @@ pub fn yyparse<L: YyLexer>(lexer: &mut L,
                 };
                 // $n / @@n 由 rust.m4 的取值/位置宏直接展开为帧访问；
                 // 所有权语义：每个 $n 引用取走槽位（重复引用需先绑定）。
-                // 动作内可用的控制流接口（对照 C 预处理器宏；Cell 共享可变性）。
-                // C 原文：yyerrok=yyerrstatus=0(745)；yyclearin=yychar=empty(746)；
-                //   YYRECOVERING=!!yyerrstatus(754)；YYACCEPT(748)/YYABORT(749)/
-                //   YYERROR(750->yyerrorlab)/YYNOMEM(751)。YYBACKUP v0 不支持。
-                #[derive(Clone, Copy, PartialEq)]
-                enum Ctl { None, Accept, Abort, Error, NoMem }
+                // PA9：动作体已移入模块级 yyaction_N 子函数（文件上方发射段），
+                // 控制流闭包（YYERROR/yyerrok/yyclearin...）随之注入各子函数；
+                // 此处仅保留 Ctl 通道——动作臂调用子函数后回写 yyval/yyloc/yyctl，
+                // match 后单点调用并统一派发（语义与 v0 的动作后派发等价，见
+                // README 账）；谓词规则（predicate case）仍内联：条件失败直跳
+                // ErrorLab。fn 指针分派令 yyparse 帧与臂数解耦（debug 构建下
+                // 每臂独立 let 会按臂数堆叠值元组槽位，详见 rust.m4 账）。
                 let yyctl = ::std::cell::Cell::new(Ctl::None);
-                #[allow(non_snake_case)]
-                let yyerrok = || yyerrstatus.set(0);
-                #[allow(non_snake_case)]
-                let yyclearin = || yychar.set(YYEMPTY);
-                #[allow(non_snake_case)]
-                let YYRECOVERING = || yyerrstatus.get() != 0;
-                #[allow(non_snake_case)]
-                let YYACCEPT = || yyctl.set(Ctl::Accept);
-                #[allow(non_snake_case)]
-                let YYABORT = || yyctl.set(Ctl::Abort);
-                #[allow(non_snake_case)]
-                let YYERROR = || yyctl.set(Ctl::Error);
-                #[allow(non_snake_case)]
-                let YYNOMEM = || yyctl.set(Ctl::NoMem);
-                #[allow(non_snake_case)]
-                let YYBACKUP = || {
-                    panic!("YYBACKUP is not supported by the Rust skeleton (v0)")
+                type YyActionFn = fn(&mut @{]b4_yystype[@}, &mut @{YyLoc@}, YyLoc,
+                                     &::std::cell::Cell<i32>, &::std::cell::Cell<i32>,
+                                     &mut dyn FnMut(&YyLoc, &str)]b4_subfn_parse_param_types(b4_parse_param)[) -> (]b4_yystype[, YyLoc, Ctl);
+                // C 1945-1949：switch (yyn) { 用户动作 default: break; }
+                let yy_actf: Option<YyActionFn> = match yyrule {
+                ]m4_pushdef([b4_case], [b4_action_call_case($1, $3)])dnl
+b4_user_actions[]m4_popdef([b4_case])[
+                    yy__ => None
                 };
-                // C 1945-1949：switch (yyn) { 用户动作 default: break; }（动作由动作宏发射）
-                match yyrule {
-                ]b4_user_actions[
-                    yy__ => {}
+                if let Some(yy_actf) = yy_actf {
+                    let (yy_actval, yy_actloc, yy_actctl) =
+                        yy_actf(&mut yyframe, &mut yyflocs, yyloc,
+                                &yyerrstatus, &yychar,
+                                yyerror]b4_subfn_parse_param_args(b4_parse_param)[);
+                    yyval = yy_actval;
+                    yyloc = yy_actloc;
+                    yyctl.set(yy_actctl);
                 }
                 // C 的 YYxxx 宏为立即 goto；这里经 Cell 在动作后派发（语义等价）。
                 match yyctl.get() {

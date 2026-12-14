@@ -19,6 +19,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 m4_include(b4_skeletonsdir/[c-like.m4])
+SRCRUSTM4V9
+
 
 
 ## ------------ ##
@@ -217,10 +219,13 @@ m4_define([b4_parse_param], b4_parse_param)
 # Extra formal arguments of yyparse (Rust style: `name: Type`).
 # %lex-param is NOT forwarded: the YyLexer implementation owns its own
 # parameters (v0 contract; see README-fork.md).
+# PA9 修正：改为 m4_map 直连（逐「对」应用 b4_param_decl，$1 = 声明文本），
+# 不再经 b4_remove_comma 的空实参移位——旧形态对 %parse-param 值文本的
+# 引号层级敏感（首个形参前导逗号缺失缺陷，消费方被迫用前导逗号规避）。
+# PA9 起消费方语法已去掉前导逗号规避（见 dendro-parse adapted 语法）。
 m4_define([b4_parse_param_decl],
 [m4_ifset([b4_parse_param],
-          [b4_remove_comma([$1],
-                           b4_param_decls(b4_parse_param))],
+          [b4_param_decls(b4_parse_param)],
           [$1])])
 
 m4_define([b4_param_decls],
@@ -247,6 +252,8 @@ m4_unquote([$2])
 # b4_predicate_case(LABEL, CONDITIONS)
 # ------------------------------------
 # 谓词规则：条件不成立 -> YYERROR（进恢复）。
+# PA9：谓词规则不子函数化（条件失败需直跳 ErrorLab，且条件里的 $n 直接读
+# yyparse 的帧），仍留在 yyparse 内联臂。
 m4_define([b4_predicate_case],
 [                $1 => {
                 if !(m4_unquote([$2])) {
@@ -254,6 +261,160 @@ m4_define([b4_predicate_case],
                     continue 'yystate_machine;
                 }
                 }])
+
+
+## --------------------------- ##
+## Action sub-functions (PA9). ##
+## --------------------------- ##
+
+# ARCH PA9「全力缩小 stack size」：每条含动作的规则发射一个模块级
+# #[inline(never)] fn yyaction_N，yyparse 自身帧只含 LALR 栈机状态（常数
+# 大小，不随动作数线性增长）；各动作的局部量/中间值活在各子函数的小帧里
+# （与单条规则成正比）。动作文本（scan-code 展开后）逐字节原样内嵌，仅
+# 发射外壳变化。同一份 b4_actions muscle 由 lalr1.rust 用 m4_pushdef 跑
+# 两遍：b4_action_subfn_case 发射函数体，b4_action_call_case 发射调用臂。
+# 控制流协议：YYACCEPT/YYABORT/YYERROR/YYNOMEM 由子函数内的同名闭包写入
+# 局部 Ctl Cell，经返回值带回 yyparse 统一派发（与 v0 的动作后派发语义
+# 等价）；yyerrok/yyclearin/YYRECOVERING 经转发进来的解析器状态 Cell 实现。
+
+# b4_pair_decl([X]) / b4_pair_name([X]) / b4_pair_type([X])
+# ---------------------------------------------------------
+# %parse-param 「对」的 decl/name/type 分量。$1 = decl 分量纯文本（实参收集
+# 已剥净引号壳；适配语法首参前导逗号写法时以「, 」开头，index=0 可判定）。
+# name/type 用 substr/index 纯算术取冒号前后字段（逗号值形态也不会切割
+# 实参——substitution 文本的逗号不改变本调用已定的实参边界）。
+m4_define([b4_pair_decl],
+[m4_if(m4_index([$1], [,]), [0],
+       [m4_substr([$1], [2], m4_eval(m4_len([$1]) - 2))],
+       [$1])])
+
+m4_define([b4_pair_name],
+[m4_if(m4_index([$1], [,]), [0],
+       [m4_substr([$1], [2], m4_eval(m4_index([$1], [:]) - 2))],
+       [m4_substr([$1], [0], m4_index([$1], [:]))])])
+
+m4_define([b4_pair_type],
+[m4_bpatsubst(m4_substr([$1], m4_eval(m4_index([$1], [:]) + 1),
+              m4_eval(m4_len([$1]) - m4_index([$1], [:]) - 1)), [^ +], [])])
+
+
+# b4_param_subfn_decl(PAIR)
+# -------------------------
+# 单个 %parse-param 元素 -> 子函数形参（自带 ", " 前缀）。PAIR 经 $1 转发
+# 给 b4_pair_decl（$1 substitution 的文本逗号不切割已收集的实参边界）。
+m4_define([b4_param_subfn_decl],
+[m4_if([1], [1], [, ]b4_pair_decl($1))])
+
+
+# b4_subfn_parse_param_decls
+# --------------------------
+# 全部 %parse-param 的子函数形参表（", a: T, b: U"；无 %parse-param 时空）。
+# 调用约定同上游 b4_param_decls：以 (b4_parse_param) 为参——宏展开的
+# [decl, type] 对随顶层逗号分裂为 $@，经 [$@] 重引号后 m4_map 逐「对」应用。
+m4_define([b4_subfn_parse_param_decls],
+[m4_map([b4_param_subfn_decl], [$@])])
+
+
+# b4_param_subfn_arg(PAIR)
+# ------------------------
+# 单个 %parse-param 元素 -> 调用侧实参名（自带 ", " 前缀）。
+m4_define([b4_param_subfn_arg],
+[m4_if([1], [1], [, ]b4_pair_name($1))])
+
+
+# b4_subfn_parse_param_args
+# -------------------------
+# 全部 %parse-param 的调用实参表（", a, b"；无 %parse-param 时空）。
+# 约定同 b4_subfn_parse_param_decls（[$@] 重引号）。
+m4_define([b4_subfn_parse_param_args],
+[m4_map([b4_param_subfn_arg], [$@])])
+
+
+# b4_param_subfn_type(PAIR)
+# -------------------------
+# 单个 %parse-param 元素 -> 仅类型（fn 指针类型形参表用；fn 类型不许带
+# 形参名）。
+m4_define([b4_param_subfn_type],
+[m4_if([1], [1], [, ]b4_pair_type($1))])
+
+
+# b4_subfn_parse_param_types
+# --------------------------
+# 全部 %parse-param 的仅类型表（供 YyActionFn fn 指针类型；无 %parse-param
+# 时空）。约定同上（[$@] 重引号）。
+m4_define([b4_subfn_parse_param_types],
+[m4_map([b4_param_subfn_type], [$@])])
+
+
+# b4_action_subfn_case(ID, CODE, [COMMENTS], PARAM-DECLS)
+# -------------------------------------------------------
+# 规则 N 的动作 -> 模块级独立函数（PA9）。CODE 原样内嵌（动作文本逐字节
+# 不变）；前置段注入与 v0 yyparse Reduce 臂完全同构的上下文（yyval 默认
+# 取首元素、yyloc 默认合并、控制流闭包），保证语义等价。
+# PARAM-DECLS 由 lalr1.rust 的 pushdef 包装经 m4_dquote 作为第 4 参传入
+# （含逗号的形参表不可在 rust.m4 装载期裸烘焙进 m4_define 实参流——顶层
+# 逗号会切参数）。
+# Rust 字面方括号一律写 @{ @}（scan-skel 终段转换，对 m4 惰性）；花括号
+# 字面；b4_yystype 装载期烘焙（值型名无顶层逗号）；m4_ifval/m4_unquote
+# 以 $N 为参，在块内惰性、展开期求值。
+# 签名对照 yacc.c 动作可见上下文：
+#   yyframe/yyflocs      — RHS 值/位置帧（$N = mem::take 所有权语义不变）
+#   yyloc_in             — YYLLOC_DEFAULT 合并后的 @@$ 初值（经 yyloc 读改带回）
+#   yyerrstatus/yychar   — yyerrok/yyclearin/YYRECOVERING 所需解析器状态
+#   yyerror + %parse-param — 动作可见外部上下文，逐参转发
+#   返回 (yyval, yyloc, Ctl)
+m4_define([b4_action_subfn_case],
+[m4_ifval([$3], [// $3
+])dnl
+#@{inline(never)@}
+#@{allow(unused_variables, unused_mut, unused_assignments, unused_parens, unused_braces, non_snake_case)@}
+fn yyaction_$1(mut yyframe: &mut @{]b4_yystype[@}, mut yyflocs: &mut @{YyLoc@}, yyloc_in: YyLoc,
+               yyerrstatus: &::std::cell::Cell<i32>, yychar: &::std::cell::Cell<i32>,
+               yyerror: &mut dyn FnMut(&YyLoc, &str)$4) -> (]b4_yystype[, YyLoc, Ctl) {
+    // C 1928：yyval = yyvsp@{1-yylen@}（默认取首元素；空帧干净取 Default，
+    // 与 yacc.c 读未定义栈顶的 undocumented 差异见 README-fork.md 偏差账）。
+    let mut yyval: ]b4_yystype[ = if !yyframe.is_empty() { yyframe@{0@}.clone() } else { Default::default() };
+    // C 1930-1933：YYLLOC_DEFAULT 默认合并已由调用方算好传入；@@$（yyloc）
+    // 的读改经返回值带回。
+    let mut yyloc: YyLoc = yyloc_in;
+    // 动作内控制流接口（对照 C 预处理器宏；Cell 共享可变性）。
+    // C 原文：yyerrok=yyerrstatus=0(745)；yyclearin=yychar=empty(746)；
+    //   YYRECOVERING=!!yyerrstatus(754)；YYACCEPT(748)/YYABORT(749)/
+    //   YYERROR(750->yyerrorlab)/YYNOMEM(751)。YYBACKUP v0 不支持。
+    let yyctl = ::std::cell::Cell::new(Ctl::None);
+    #@{allow(non_snake_case)@}
+    let yyerrok = || yyerrstatus.set(0);
+    #@{allow(non_snake_case)@}
+    let yyclearin = || yychar.set(YYEMPTY);
+    #@{allow(non_snake_case)@}
+    let YYRECOVERING = || yyerrstatus.get() != 0;
+    #@{allow(non_snake_case)@}
+    let YYACCEPT = || yyctl.set(Ctl::Accept);
+    #@{allow(non_snake_case)@}
+    let YYABORT = || yyctl.set(Ctl::Abort);
+    #@{allow(non_snake_case)@}
+    let YYERROR = || yyctl.set(Ctl::Error);
+    #@{allow(non_snake_case)@}
+    let YYNOMEM = || yyctl.set(Ctl::NoMem);
+    #@{allow(non_snake_case)@}
+    let YYBACKUP = || {
+        panic!("YYBACKUP is not supported by the Rust skeleton (v0)")
+    };
+m4_unquote([$2])
+    (yyval, yyloc, yyctl.get())
+}
+])
+
+
+# b4_action_call_case(ID, COMMENTS)
+# ---------------------------------
+# yyparse 内 match yyrule 的分派臂（PA9）：动作文本（CODE）不在此展开（函数
+# 体在 b4_action_subfn_case），臂只产 fn 指针（统一 YyActionFn 类型，见
+# lalr1.rust match 前的定义）；统一调用+回写在 match 之后单点完成。
+# 每臂一个 let 会令 debug 构建的 yyparse 帧随臂数线性膨胀（2,255 臂 × 每臂
+# 值元组槽位 ≈ 6 MiB——正是本工程要消灭的形态），故必须单点化。
+m4_define([b4_action_call_case],
+[                $1 => Some(yyaction_$1 as YyActionFn),m4_ifval([$2], [ // $2])dnl])
 
 ## ------------------------ ##
 ## Control flow in actions. ##
